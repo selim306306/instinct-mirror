@@ -343,52 +343,69 @@ function geminiError(status, msg) {
   if (status === 400 && /API key not valid|API_KEY_INVALID/i.test(msg)) return 'مفتاح Gemini مش صحيح (400). راجع المفتاح من الإعدادات.';
   if (status === 403) return 'المفتاح مرفوض (403). اتأكد إن Generative Language API متفعّل على المفتاح.';
   if (status === 429) return 'الحد المجاني خلص دلوقتي (429). استنى شوية وجرب تاني.';
+  if (status === 503 || status === 500 || status === 502 || status === 504) return 'جوجل مشغول دلوقتي (' + status + ') والموديل مش راد. جرب تاني بعد شوية.';
   if (status === 404) return 'الموديل مش متاح على المفتاح ده (404).';
   return 'Gemini رفض الطلب (' + status + '): ' + (msg || 'من غير تفاصيل');
 }
+
+const RETRY_STATUS = new Set([429, 500, 502, 503, 504]);
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function askGemini(systemText, history) {
   const contents = history.map(m => ({
     role: m.role === 'user' ? 'user' : 'model',
     parts: [{ text: m.text }]
   }));
+  const body = {
+    system_instruction: { parts: [{ text: systemText }] },
+    contents,
+    generationConfig: { temperature: 0.7, maxOutputTokens: 2048 }
+  };
 
-  let lastErr = null;
+  let lastMsg = '';
+
   for (const model of MODELS) {
-    const body = {
-      system_instruction: { parts: [{ text: systemText }] },
-      contents,
-      generationConfig: { temperature: 0.7, maxOutputTokens: 2048 }
-    };
-    let res;
-    try {
-      res = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': S.cfg.key },
-        body: JSON.stringify(body)
-      });
-    } catch (e) {
-      throw new Error('مفيش اتصال بجوجل. اتأكد من النت وجرب تاني.');
-    }
-    if (res.status === 404) { lastErr = { status: 404, msg: model + ' مش متاح' }; continue; }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let res;
+      try {
+        res = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': S.cfg.key },
+          body: JSON.stringify(body)
+        });
+      } catch (_) {
+        throw new Error('مفيش اتصال بجوجل. اتأكد من النت وجرب تاني.');
+      }
 
-    let data = null;
-    try { data = await res.json(); } catch (_) { /* ممكن يكون فاضي */ }
-    if (!res.ok) {
-      const msg = data && data.error ? data.error.message : '';
-      throw new Error(geminiError(res.status, msg));
+      let data = null;
+      try { data = await res.json(); } catch (_) { /* ممكن يكون فاضي */ }
+      const apiMsg = data && data.error ? (data.error.message || '') : '';
+
+      if (res.status === 404) { lastMsg = 'الموديل ' + model + ' مش متاح على المفتاح ده.'; break; }
+
+      if (!res.ok) {
+        if (RETRY_STATUS.has(res.status)) {
+          lastMsg = geminiError(res.status, apiMsg);
+          await wait(800);
+          continue;
+        }
+        throw new Error(geminiError(res.status, apiMsg));
+      }
+
+      const cand = data && data.candidates ? data.candidates[0] : null;
+      const txt = cand && cand.content && cand.content.parts
+        ? cand.content.parts.map(part => part.text || '').join('').trim()
+        : '';
+      if (!txt) {
+        const why = cand && cand.finishReason ? cand.finishReason : 'رد فاضي';
+        if (cand && cand.finishReason === 'MAX_TOKENS') return 'الرد اتقطع قبل ما يخلص. جرب تسأل سؤال أقصر.';
+        throw new Error('مفيش رد من الموديل (' + why + '). جرب تعيد السؤال.');
+      }
+      return txt;
     }
-    const cand = data && data.candidates ? data.candidates[0] : null;
-    const txt = cand && cand.content && cand.content.parts
-      ? cand.content.parts.map(p => p.text || '').join('').trim()
-      : '';
-    if (!txt) {
-      const why = cand && cand.finishReason ? cand.finishReason : 'رد فاضي';
-      throw new Error('مفيش رد من الموديل (' + why + '). جرب تعيد السؤال.');
-    }
-    return txt;
   }
-  throw new Error('مفيش موديل متاح على المفتاح ده' + (lastErr ? ' (' + lastErr.msg + ')' : '') + '.');
+
+  throw new Error(lastMsg || 'مفيش موديل رد. جرب تاني بعد شوية.');
 }
 
 async function sendMessage(text) {
